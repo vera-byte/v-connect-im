@@ -1,0 +1,80 @@
+
+[package]
+name = "v-connect-im"
+version = "0.1.0"
+edition = "2021"
+description = "A high-performance instant messaging server with WebSocket and HTTP support"
+authors = ["v-connect-im team"]
+
+[features]
+# 兼容 rust-analyzer 传入的工作区特性（不改变本包行为）
+# Compatible with workspace features passed by rust-analyzer (no-op in this crate)
+default = []
+postgres_backend = []
+web_actix = []
+raft_async = ["async-raft"]
+quic = ["quiche"]
+
+[dependencies]
+# 核心依赖：从 v-core 导出 / Core dependencies: exported from v-core
+v-core = { git = "https://github.com/vera-byte/v-core.git", features = ["protobuf"] }
+
+# 异步运行时和工具 / Async runtime and utilities
+tokio = { workspace = true }
+async-trait = { workspace = true }
+tokio-tungstenite = "0.20"
+futures-util = "0.3"
+
+# 序列化 / Serialization
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# 错误处理 / Error handling
+anyhow = { workspace = true }
+
+# 日志 / Logging
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# 命令行 / CLI
+clap = { workspace = true }
+
+# 时间 / Time
+chrono = { workspace = true }
+
+# Protobuf / Protocol Buffers
+prost = { workspace = true }
+
+# 并发 / Concurrency
+parking_lot = { workspace = true }
+dashmap = { workspace = true }
+
+# 数据结构 / Data structures
+schemars = { version = "0.8" }
+uuid = { workspace = true }
+
+# Web 框架 / Web framework
+actix-web = { workspace = true }
+reqwest = { version = "0.11", features = ["json"] }
+
+# 加密 / Cryptography
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+
+# 可选功能 / Optional features
+async-raft = { version = "0.6", optional = true }
+quiche = { version = "0.17", optional = true }
+tempfile = { version = "3.8", optional = true }
+
+# 工具 / Utilities
+rand = "0.8"
+flate2 = "1.0"
+tar = "0.4"
+
+# gRPC (使用与 v 相同的版本) / gRPC (same version as v)
+tonic = { version = "0.11", features = ["prost"] }
+
+[build-dependencies]
+v-core = { workspace = true }
+tonic-build = { version = "0.11", features = ["prost"] }

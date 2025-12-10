@@ -1,0 +1,181 @@
+use crate::cluster;
+use crate::plugins::runtime::PluginRuntimeManager;
+use crate::plugins::{Plugin, PluginRegistry};
+use crate::storage; // 保留数据结构定义 / Keep data structure definitions
+use dashmap::{DashMap, DashSet};
+use parking_lot::RwLock;
+use serde_json::Value;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+/// 客户端连接信息 / Client Connection Information
+#[derive(Clone)]
+pub struct Connection {
+    #[allow(dead_code)]
+    pub client_id: String, // 客户端唯一ID（当前未读取）/ Client unique ID (currently not read)
+    pub uid: Option<String>,                    // 用户ID / User ID
+    pub addr: SocketAddr,                       // 客户端地址 / Client address
+    pub sender: mpsc::UnboundedSender<Message>, // 消息发送器 / Message sender
+    pub last_heartbeat: Arc<std::sync::Mutex<std::time::Instant>>, // 最后心跳时间 / Last heartbeat time
+}
+
+/// 服务端全局状态 / Server Global State
+pub struct VConnectIMServer {
+    pub connections: Arc<DashMap<String, Connection>>, // 客户端连接 / Client connections
+    // pub webhook_config: Option<crate::config::WebhookConfigLite>, // 已移除 / Removed
+    pub auth_config: Option<crate::config::AuthConfigLite>, // 鉴权配置 / Auth configuration
+    pub plugin_registry: Arc<PluginRegistry>,               // 通用插件注册中心 / Plugin registry
+    pub plugin_runtime_manager: Option<Arc<PluginRuntimeManager>>, // 插件运行时管理器 / Plugin runtime manager
+    pub plugin_connection_pool: Option<Arc<crate::plugins::runtime::PluginConnectionPool>>, // 插件连接池 / Plugin connection pool
+    pub plugin_config: Arc<RwLock<Value>>, // 插件配置快照 / Plugin config snapshot
+    pub acked_ids: Arc<DashMap<String, DashSet<String>>>, // 已确认消息ID / Acked message IDs per client
+    pub node_id: String,                                  // 当前节点ID / Current node ID
+    pub directory: Arc<cluster::directory::Directory>,    // 目录服务 / Directory service
+    pub broker: cluster::broker::ShardBroker,             // 分片代理 / Shard broker
+    // storage 字段已移除，使用 plugin_connection_pool.storage_* 方法 / storage field removed, use plugin_connection_pool.storage_* methods
+    pub raft: Arc<cluster::raft::RaftCluster>, // Raft集群 / Raft cluster
+    pub rooms: Arc<DashMap<String, DashSet<String>>>, // 房间到UID集合 / Room -> UIDs
+    pub uid_clients: Arc<DashMap<String, DashSet<String>>>, // UID到客户端集合 / UID -> client_ids
+    pub quic_conn_count: Arc<std::sync::atomic::AtomicUsize>, // QUIC连接数 / QUIC connection count
+    pub quic_path_updates: Arc<std::sync::atomic::AtomicUsize>, // QUIC路径更新计数 / QUIC path updates count
+    pub quic_stream_sent: Arc<std::sync::atomic::AtomicUsize>, // QUIC stream发送计数 / QUIC stream sent count
+    pub quic_dgram_sent: Arc<std::sync::atomic::AtomicUsize>, // QUIC datagram发送计数 / QUIC dgram sent count
+    pub quic_stream_recv: Arc<std::sync::atomic::AtomicUsize>, // QUIC stream接收计数 / QUIC stream recv count
+    pub quic_dgram_recv: Arc<std::sync::atomic::AtomicUsize>, // QUIC datagram接收计数 / QUIC dgram recv count
+    pub blocked_uids: Arc<dashmap::DashSet<String>>,          // 封禁UID集合 / Blocked UIDs
+    pub uid_rate_limits: Arc<dashmap::DashMap<String, (usize, usize, i64)>>, // UID限流 (limit, count, window_start_ms)
+}
+
+impl VConnectIMServer {
+    /// 构建默认服务器实例 / Build default server instance
+    pub fn new() -> Self {
+        let directory = Arc::new(cluster::directory::Directory::new());
+        let raft = Arc::new(cluster::raft::RaftCluster::new(
+            directory.clone(),
+            "node-local".to_string(),
+        ));
+        let plugin_registry = Arc::new(PluginRegistry::new());
+        Self {
+            connections: Arc::new(DashMap::new()),
+            // webhook_config: None,  // 已移除 / Removed
+            auth_config: None,
+            plugin_registry,
+            plugin_runtime_manager: None,
+            plugin_connection_pool: None,
+            plugin_config: Arc::new(RwLock::new(Value::Null)),
+            acked_ids: Arc::new(DashMap::new()),
+            node_id: "node-local".to_string(),
+            directory,
+            broker: cluster::broker::ShardBroker::new(),
+            raft,
+            rooms: Arc::new(DashMap::new()),
+            uid_clients: Arc::new(DashMap::new()),
+            quic_conn_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            quic_path_updates: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            quic_stream_sent: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            quic_dgram_sent: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            quic_stream_recv: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            quic_dgram_recv: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            blocked_uids: Arc::new(dashmap::DashSet::new()),
+            uid_rate_limits: Arc::new(dashmap::DashMap::new()),
+        }
+    }
+
+    // /// 配置Webhook / Configure webhook (已移除 / Removed)
+    // pub fn with_webhook_config(mut self, config: crate::config::WebhookConfigLite) -> Self {
+    //     self.webhook_config = Some(config);
+    //     self
+    // }
+
+    /// 配置鉴权 / Configure auth
+    pub fn with_auth_config(mut self, config: crate::config::AuthConfigLite) -> Self {
+        self.auth_config = Some(config);
+        self
+    }
+
+    /// 注册通用插件 / Register generic plugin
+    pub fn with_plugin(self, plugin: Arc<dyn Plugin>) -> Self {
+        self.plugin_registry.register(plugin);
+        self
+    }
+
+    /// 配置节点并初始化存储 / Configure node and init storage
+    pub fn with_node(
+        mut self,
+        node_id: String,
+        directory: Arc<cluster::directory::Directory>,
+    ) -> Self {
+        self.node_id = node_id.clone();
+        self.directory = directory.clone();
+        self.directory.register_node(cluster::router::NodeInfo {
+            node_id,
+            weight: 1,
+            is_alive: true,
+        });
+        // storage 已移除，使用插件 / storage removed, use plugin
+        self
+    }
+
+    /// 配置Raft集群 / Configure raft cluster
+    pub fn with_raft(mut self, raft: Arc<cluster::raft::RaftCluster>) -> Self {
+        self.raft = raft;
+        self
+    }
+
+    /// 设置插件运行时管理器 / Set plugin runtime manager
+    pub fn with_plugin_runtime_manager(mut self, manager: Arc<PluginRuntimeManager>) -> Self {
+        self.plugin_runtime_manager = Some(manager);
+        self
+    }
+
+    /// 设置插件连接池 / Set plugin connection pool
+    pub fn with_plugin_connection_pool(
+        mut self,
+        pool: Arc<crate::plugins::runtime::PluginConnectionPool>,
+    ) -> Self {
+        self.plugin_connection_pool = Some(pool);
+        self
+    }
+}
+
+/// 便捷克隆 / Convenience clone
+impl Clone for VConnectIMServer {
+    fn clone(&self) -> Self {
+        Self {
+            connections: self.connections.clone(),
+            // webhook_config: self.webhook_config.clone(),  // 已移除 / Removed
+            auth_config: self.auth_config.clone(),
+            plugin_registry: self.plugin_registry.clone(),
+            plugin_runtime_manager: self.plugin_runtime_manager.clone(),
+            plugin_connection_pool: self.plugin_connection_pool.clone(),
+            plugin_config: self.plugin_config.clone(),
+            acked_ids: self.acked_ids.clone(),
+            node_id: self.node_id.clone(),
+            directory: self.directory.clone(),
+            broker: cluster::broker::ShardBroker::new(),
+            raft: self.raft.clone(),
+            rooms: self.rooms.clone(),
+            uid_clients: self.uid_clients.clone(),
+            quic_conn_count: self.quic_conn_count.clone(),
+            quic_path_updates: self.quic_path_updates.clone(),
+            quic_stream_sent: self.quic_stream_sent.clone(),
+            quic_dgram_sent: self.quic_dgram_sent.clone(),
+            quic_stream_recv: self.quic_stream_recv.clone(),
+            quic_dgram_recv: self.quic_dgram_recv.clone(),
+            blocked_uids: self.blocked_uids.clone(),
+            uid_rate_limits: self.uid_rate_limits.clone(),
+        }
+    }
+}
+
+impl VConnectIMServer {
+    pub fn set_plugin_config(&self, value: Value) {
+        *self.plugin_config.write() = value;
+    }
+
+    pub fn get_plugin_config(&self) -> Value {
+        self.plugin_config.read().clone()
+    }
+}
